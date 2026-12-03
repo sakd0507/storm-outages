@@ -1,0 +1,22 @@
+# data: lives in the GCS bucket, never in Git
+*.csv
+!results/*.csv
+*.csv.gz
+*.parquet
+*.dbx
+*.zip
+data/
+raw/
+bronze/
+silver/
+gold/
+
+# credentials
+*.json
+.env
+*key*
+
+# notebook and Python clutter
+.ipynb_checkpoints/
+__pycache__/
+*.log
