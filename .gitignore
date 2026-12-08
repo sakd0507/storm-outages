@@ -1,4 +1,4 @@
-# Data and outputs never go to GitHub (they live in gs://storm-outages)
+# Raw data, models and local outputs stay outside Git; see the explicit demo exception below.
 data/
 /raw/
 /bronze/
@@ -28,3 +28,17 @@ venv/
 .ipynb_checkpoints/
 .DS_Store
 .vscode/
+
+# Local dashboard environment and isolated experiments
+.venv-dashboard/
+.spark-deps/
+local-data/
+local-results/
+*.joblib
+/dashboard/VERIFICATION.json
+/dashboard/IMPLEMENTATION_STATUS.txt
+/outputs/
+
+# Small derived prediction export, explicitly included for the hosted demo.
+!dashboard/hosted_export/
+!dashboard/hosted_export/predictions.parquet
