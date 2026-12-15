@@ -16,6 +16,11 @@ Never write into `raw/`, `bronze/` or `silver/`.
 
 | Phase | Script | Reads | Writes | Presentation section |
 | --- | --- | --- | --- | --- |
+| 1a | `scripts/ingest_raw_v2.sh`, `scripts/ingest_remaining.sh` | Figshare (EAGLE-I), NOAA NCEI | `raw/eaglei/`, `raw/storm_events/details/` | Data collection |
+| 1b | `scripts/bronze.py` | `raw/` | `bronze/` (outages, storms, MCC, DQI, coverage), `results/row_counts/` | Data storage / ETL |
+| 2a | `scripts/phase2_all.py` (zone mapping, silver storms) | `bronze/storm_events`, `raw/nws_zone_county/` | `bronze/zone_county/`, `silver/storms/` | Data pre-processing / ETL |
+| 2b | `scripts/phase2_all.py` (customer counts, silver outages) | `bronze/eaglei_outages`, `bronze/mcc`, `bronze/coverage_history`, `raw/census/` | `silver/county_quality/`, `silver/outages/`, `silver/coverage_by_state_year/` | Data pre-processing / ETL, cleaning rules |
+| 2c | `notebooks/Phase2_Clean_and_Explore_final.ipynb` | `results/phase2/`, `silver/` | `results/phase2/eda/figures/` | Exploratory analysis |
 | 3a | `src/gold/build_outage_events.py` | `silver/outages` | `outage_events/` | Data pre-processing / ETL |
 | 3b | `src/gold/pair_storms.py` | `silver/storms`, `silver/county_quality`, `outage_events/` | `storm_outage_pairs/` (labels) | Data pre-processing / ETL |
 | 3 checks | `src/gold/check_gold.py`, `check_years.py`, `check_counties.py`, `check_sample.py` | gold and silver | `results/phase3_checks/` | Data (quality issues found) |
@@ -34,6 +39,83 @@ src/models/         Phase 4: train_task_a.py (classification), train_task_b.py (
 tests/              make_fake_silver.py: tiny fake silver layer for a local smoke test
 notebooks/          exploration and charts for the deck
 ```
+## Phase 1: ingest and bronze
+
+Goal: every raw file in the bucket, converted to typed Parquet, with row counts checked.
+
+```
+# in Cloud Shell: download into the bucket (resumable; files already complete are skipped)
+gcloud storage cat gs://storm-outages/scripts/ingest_raw_v2.sh | bash -s storm-outages
+gcloud storage cat gs://storm-outages/scripts/ingest_remaining.sh | bash -s storm-outages
+
+# on Dataproc: raw CSV -> bronze Parquet + row counts
+gcloud dataproc jobs submit pyspark gs://storm-outages/scripts/bronze.py \
+    --cluster=<cluster> --region=us-east1 -- --bucket storm-outages --years 2014-2022
+```
+
+| Script | Reads | Writes |
+| --- | --- | --- |
+| `scripts/ingest_raw_v2.sh`, `scripts/ingest_remaining.sh` | Figshare 24237376, NOAA NCEI | `raw/eaglei/`, `raw/storm_events/details/` |
+| `scripts/bronze.py` | `raw/` | `bronze/eaglei_outages/`, `bronze/storm_events/`, `bronze/mcc/`, `bronze/dqi/`, `bronze/coverage_history/`, `results/row_counts/` |
+| `notebooks/Phase1_Bronze_on_Dataproc.ipynb` | | Submits `bronze.py` from Colab and previews the output |
+
+Rules: every column is read as text, then cast explicitly; `fips_code` is 5-character text (`01001` keeps its leading zero); `customers_out` is a whole number; `run_start_time` is UTC; NOAA `STATE_FIPS` (2 characters) and `CZ_FIPS` (3 characters) stay text. Outage and storm tables are partitioned by `year`.
+
+Results:
+
+| Year | EAGLE-I rows | NOAA events |
+| --- | --- | --- |
+| 2014 | 1,689,460 | 59,475 |
+| 2015 | 12,939,157 | 57,907 |
+| 2016 | 13,306,024 | 56,005 |
+| 2017 | 15,078,364 | 57,045 |
+| 2018 | 21,776,806 | 62,713 |
+| 2019 | 24,074,122 | 67,867 |
+| 2020 | 25,545,517 | 61,281 |
+| 2021 | 24,826,102 | 61,389 |
+| 2022 | 25,796,465 | 69,887 |
+| **Total** | **165,032,017** (paper: 165,032,026, −9) | **553,569** |
+
+The 9-row gap is in the published files: the 2014 raw file itself has 1,689,460 data rows. 2014 covers November–December only. Figshare blocked downloads from Cloud Shell (HTTP 403) partway through, so the 2021 and 2022 outage files were downloaded in a browser and uploaded through the Console. The Figshare record also holds 2023–2025 files, which are out of scope and were not downloaded.
+
+## Phase 2: clean and explore
+
+Goal: clean silver tables that Phase 3 builds on, plus the exploratory charts.
+
+```
+# one-time: Census county population -> raw/census/acs_households.csv (notebook Section 4b)
+# on Dataproc: all of Phase 2 in one job (about 25 min on 2 x n4-standard-2 workers)
+gcloud dataproc jobs submit pyspark gs://storm-outages/scripts/phase2_all.py \
+    --cluster=<cluster> --region=us-east1 -- --bucket storm-outages --years 2014-2022
+```
+
+Run `--years 2014` first as a check (about 3 minutes). Finish with `2014-2022`: the summary tables in `results/phase2/` show only the years of the last run.
+
+| Step in `phase2_all.py` | What it does | Writes |
+| --- | --- | --- |
+| 1 Zone mapping | NWS zone–county file (`bp18mr25.dbx`), then county-name matching for leftover zones | `bronze/zone_county/` |
+| 2 Silver storms | Keeps 22 outage-relevant types; drops funnel cloud, heat and marine types (by name); builds start and end times and converts them to UTC with `CZ_TIMEZONE`; maps every storm to a county (zone storms expand to one row per county); parses wind (knots), hail (inches), EF rating | `silver/storms/` (one row per storm event per county) |
+| 3 County customer counts | Keeps the MCC count unless it is missing, under half the Census estimate, or exceeded twice by outages; then uses 2021 Census population × customers per person (state median, else national 0.526) learned where MCC looks right | `silver/county_quality/` |
+| 4 Silver outages | Removes duplicate readings; percent out = `customers_out / denominator`; gap since the previous reading; stale-map flag (same value > 4 days); low-coverage flag (< 50%) | `silver/outages/`, `silver/coverage_by_state_year/` |
+| 5 Summaries | Small CSVs for checks and charts; step timings | `results/phase2/`, `results/benchmarks/phase2/` |
+
+`notebooks/Phase2_Clean_and_Explore_final.ipynb` runs the job from Colab, checks the results and draws the six exploration charts (`results/phase2/eda/figures/`). `scripts/silver_storms.py` and `scripts/silver_outages.py` are the earlier two-script version, kept for reference; use `phase2_all.py`.
+
+Results (2014–2022):
+
+| Check | Result |
+| --- | --- |
+| Storm rows filed by zone (outage-relevant) | 37% |
+| Zone rows mapped to a county | 92.7% (90.0% NWS file, 2.7% name match); 7.3% unmapped, mostly western mountain zones, dropped |
+| Storms | 553,569 → 453,649 outage-relevant → 443,343 mapped events → 482,902 storm–county rows |
+| Storm time checks | 0 unparsed, 0 unknown time zones, 0 mismatches with NOAA's text timestamp, 0 negative durations |
+| Time-zone spot check | Bergen County NJ, 26 Nov 2014 snowstorm: outages rise inside the converted storm window |
+| Outage duplicates | 0 |
+| Customer counts | 2,837 counties MCC, 254 Census estimate, 4 none; unusable counties 535 → 53 (1.46% of readings) |
+| Stale-map readings | 1,350,880 (0.82%) |
+| Silver layer size | 1.24 GiB |
+
+Columns Phase 3 should use: `denominator` (not `mcc_customers`), `pct_out`, `denominator_ok` (false = leave out of percent-based labels), `mins_since_prev`, `stale_map`, `low_coverage`; in storms, `begin_utc`, `end_utc`, `county_fips`, `EPISODE_ID`. Never use `damage_property_usd` as a model input.
 
 ## Phase 3: outage events and storm pairing
 
@@ -112,15 +194,6 @@ python src/gold/pair_storms.py --silver /tmp/fake/silver --out /tmp/fake/gold --
 ```
 
 Expected: 4 outage events and 4 storm–county pairs, 1 of them a large outage. The model scripts need more rows than the fake layer has; they were tested on a synthetic table of about 6,000 pairs.
-
-## Phase 1: ingest and bronze (Neha)
-
-- `scripts/ingest_raw_v2.sh`, `scripts/ingest_remaining.sh`: download EAGLE-I (Figshare 24237376) and NOAA Storm Events details 2014–2022 into `gs://storm-outages/raw/` (resumable).
-- `scripts/bronze.py`: raw CSV → typed Parquet partitioned by year in `gs://storm-outages/bronze/`, plus row counts per year.
-- `notebooks/Phase1_Bronze_on_Dataproc.ipynb`: submits `bronze.py` to Dataproc from Colab and previews the output.
-- Result: 165,032,017 EAGLE-I rows vs 165,032,026 in the paper (−9); 553,569 NOAA events. See `results/phase1_row_counts.csv`.
-
-Figshare blocked downloads from Cloud Shell (HTTP 403) partway through, so the 2021 and 2022 outage files were downloaded in a browser and uploaded through the Console.
 
 ## Data sources
 
